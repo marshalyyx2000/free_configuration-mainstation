@@ -254,6 +254,10 @@ def run_upload(
             f"下装 station.zip（模型 {model_mb}）",
             lambda: client.download_file("/SMCD/station.zip", zipp, file_inf=2),
         )
+        if len(zipp) >= 20 * 1024 * 1024:
+            settle = min(60.0, 5.0 + len(zipp) / (2 * 1024 * 1024))
+            log(f"大模型下装后等待装置落盘/unzip {settle:.1f}s …")
+            time.sleep(settle)
         timer.run(
             "结束旧 iec61850router ASDU0xCA INF=8",
             lambda: client.stop_iec61850_router(),
@@ -266,11 +270,37 @@ def run_upload(
             log("警告: 30 秒内 102 仍在监听，仍下发 61850 生效")
         else:
             log("102 已关闭，旧 iec61850router 已退出")
-        timer.run(
-            "配置生效 ASDU0xCA INF=2",
-            lambda: client.effect_61850(),
-        )
-        log("下装与生效完成（COT=0x14）")
+        effect_ok = False
+        t_effect = time.monotonic()
+        last_err: Exception | None = None
+        for attempt in range(3):
+            try:
+                if attempt == 0:
+                    log("▶ 配置生效 ASDU0xCA INF=2 …")
+                else:
+                    log(f"▶ 配置生效 ASDU0xCA INF=2 重试 {attempt}/2 …")
+                client.effect_61850()
+                effect_ok = True
+                last_err = None
+                break
+            except Exception as ex:  # noqa: BLE001 — 运维侧需记录后重试/软继续
+                last_err = ex
+                log(f"警告: INF=2 未获肯定应答：{ex}")
+                if attempt < 2:
+                    time.sleep(10.0)
+        timer.add("配置生效 ASDU0xCA INF=2", time.monotonic() - t_effect)
+        if not effect_ok:
+            if wait_genconfig:
+                log(
+                    "警告: INF=2 仍失败，但已勾选等待 genconfig；"
+                    "继续观测 102（装置可能已异步拉起 router）"
+                )
+            elif last_err is not None:
+                raise last_err
+            else:
+                raise RuntimeError("配置命令 INF=2 失败")
+        if effect_ok:
+            log("下装与生效完成（COT=0x14）")
         log(
             f"装置将跑 genconfig.jar（模型约 {model_mb}），"
             f"预期 {GENCONFIG_HINT_TEXT} 后 102 才监听"
