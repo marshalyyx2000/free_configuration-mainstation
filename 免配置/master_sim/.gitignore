@@ -5,4 +5,5 @@ build-qt/
 bin/
 out/
 sim_master_qt/build-qt/
+sim_master_qt/build-qt-linux/
 sim_master_qt/dist/

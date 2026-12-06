@@ -26,6 +26,8 @@ class Maintain104Config:
     port: int = 2405
     asdu_addr: int = 1
     timeout: float = 30.0
+    # ASDU 0xCA INF=2：大 SMCD 解压/StartProgram 可能远超普通 30s
+    effect_61850_timeout: float = 15 * 60.0
 
 
 class Iec104MaintainClient:
@@ -186,13 +188,18 @@ class Iec104MaintainClient:
             if kind == 1 and payload:
                 self._send_s_ack()
 
-    def _send_i_and_recv_asdu(self, asdu: bytes, expect_typ: int) -> bytes:
+    def _send_i_and_recv_asdu(
+        self, asdu: bytes, expect_typ: int, timeout: Optional[float] = None
+    ) -> bytes:
         assert self.sock
         self.sock.sendall(self._build_i_frame(asdu))
-        return self._recv_until_asdu(expect_typ, self.cfg.timeout)
+        wait = self.cfg.timeout if timeout is None else timeout
+        return self._recv_until_asdu(expect_typ, wait)
 
-    def _send_asdu(self, asdu: bytes, expect_typ: int) -> bytes:
-        return self._send_i_and_recv_asdu(asdu, expect_typ)
+    def _send_asdu(
+        self, asdu: bytes, expect_typ: int, timeout: Optional[float] = None
+    ) -> bytes:
+        return self._send_i_and_recv_asdu(asdu, expect_typ, timeout=timeout)
 
     def _send_i_no_reply(self, asdu: bytes) -> None:
         assert self.sock
@@ -256,13 +263,20 @@ class Iec104MaintainClient:
                 frames_since_ack += 1
             pos = end
 
-    def effect_configure(self, inf: int) -> None:
+    def effect_configure(self, inf: int, timeout: Optional[float] = None) -> None:
         rii = self._next_rii()
-        asdu = self._build_asdu(0xCA, inf, bytes([rii]), cot=0x14, rii=rii)
-        resp = self._send_asdu(asdu, 0xCB)
+        # 规范 ASDU202：信息体「双命令=0」；RII 在 Cpu 头。勿把 RII 再写入 payload。
+        asdu = self._build_asdu(0xCA, inf, b"\x00", cot=0x14, rii=rii)
+        wait = (
+            timeout
+            if timeout is not None
+            else (self.cfg.effect_61850_timeout if inf == 2 else self.cfg.timeout)
+        )
+        resp = self._send_asdu(asdu, 0xCB, timeout=wait)
         if not resp or resp[0] != 0xCB or resp[2] != 0x14:
+            cot = resp[2] if resp and len(resp) > 2 else 0
             raise RuntimeError(
-                f"配置命令 INF={inf} 失败: {resp.hex() if resp else 'empty'}"
+                f"配置命令 INF={inf} 失败 COT=0x{cot:02x} resp={resp.hex() if resp else 'empty'}"
             )
 
     def stop_iec61850_router(self) -> None:
@@ -282,7 +296,7 @@ class Iec104MaintainClient:
         self.effect_configure(8)
 
     def effect_61850(self) -> None:
-        self.effect_configure(2)
+        self.effect_configure(2, timeout=self.cfg.effect_61850_timeout)
 
     def upload_config(self, ied_list: bytes, station_zip: bytes) -> None:
         self.download_file("/CONF/IEDList.xml", ied_list, file_inf=1)

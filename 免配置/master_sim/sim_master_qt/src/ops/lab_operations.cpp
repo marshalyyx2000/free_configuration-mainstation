@@ -1,6 +1,7 @@
 #include "ops/lab_operations.h"
 #include "ops/config_generator.h"
 #include "ops/iec104_maintain_client.h"
+#include "ops/lab_constants.h"
 #include "mms/comm_state_support.h"
 #include "mms/mms_client_bridge.h"
 
@@ -22,6 +23,7 @@
 #include <QTimer>
 
 #include <chrono>
+#include <exception>
 #include <optional>
 #include <stdexcept>
 
@@ -366,6 +368,7 @@ std::optional<double> runUpload(const QString& host, int maintainPort, const QSt
     Maintain104Config cfg;
     cfg.host = host;
     cfg.port = maintainPort;
+    cfg.effect61850TimeoutMs = kEffect61850TimeoutMs;
 
     Iec104MaintainClient* client = timer.run(QStringLiteral("连接运维口 2405"), [&]() {
         lg(QStringLiteral("连接运维口 %1:%2 ...").arg(host).arg(maintainPort));
@@ -376,6 +379,7 @@ std::optional<double> runUpload(const QString& host, int maintainPort, const QSt
         return c;
     });
 
+    bool effectOk = false;
     try {
         timer.run(QStringLiteral("下装 IEDList.xml"),
             [&]() {
@@ -387,6 +391,12 @@ std::optional<double> runUpload(const QString& host, int maintainPort, const QSt
                 client->downloadFile(QStringLiteral("/SMCD/station.zip"), zipp, 2);
                 return 0;
             });
+        // 大 zip 在装置侧可能仍在落盘/unzip；稍等再杀旧进程并生效，避免 INF=2 抢跑。
+        if (zipp.size() >= 20 * 1024 * 1024) {
+            const int settleMs = qMin(60000, 5000 + zipp.size() / (2 * 1024 * 1024) * 1000);
+            lg(QStringLiteral("大模型下装后等待装置落盘/unzip %1s …").arg(settleMs / 1000.0, 0, 'f', 1));
+            QThread::msleep(settleMs);
+        }
         timer.run(QStringLiteral("结束旧 iec61850router ASDU0xCA INF=8"), [&]() {
             client->stopIec61850Router();
             return 0;
@@ -401,11 +411,43 @@ std::optional<double> runUpload(const QString& host, int maintainPort, const QSt
             else
                 lg(QStringLiteral("102 已关闭，旧 iec61850router 已退出"));
         }
-        timer.run(QStringLiteral("配置生效 ASDU0xCA INF=2"), [&]() {
-            client->effect61850();
-            return 0;
-        });
-        lg(QStringLiteral("下装与生效完成（COT=0x14）"));
+        {
+            QElapsedTimer effectTimer;
+            effectTimer.start();
+            std::exception_ptr lastErr;
+            for (int attempt = 0; attempt <= kEffect61850Retries; ++attempt) {
+                try {
+                    if (attempt == 0)
+                        lg(QStringLiteral("▶ 配置生效 ASDU0xCA INF=2 …"));
+                    else
+                        lg(QStringLiteral("▶ 配置生效 ASDU0xCA INF=2 重试 %1/%2 …")
+                                .arg(attempt)
+                                .arg(kEffect61850Retries));
+                    client->effect61850();
+                    lastErr = nullptr;
+                    effectOk = true;
+                    break;
+                } catch (const std::exception& ex) {
+                    lastErr = std::current_exception();
+                    lg(QStringLiteral("警告: INF=2 未获肯定应答：%1").arg(QString::fromUtf8(ex.what())));
+                    if (attempt < kEffect61850Retries)
+                        QThread::msleep(kEffect61850RetryGapMs);
+                }
+            }
+            timer.add(QStringLiteral("配置生效 ASDU0xCA INF=2"), effectTimer.elapsed() / 1000.0);
+            if (!effectOk) {
+                if (waitGenconfig) {
+                    lg(QStringLiteral(
+                        "警告: INF=2 仍失败，但已勾选等待 genconfig；继续观测 102（装置可能已异步拉起 router）"));
+                } else if (lastErr) {
+                    std::rethrow_exception(lastErr);
+                } else {
+                    throw std::runtime_error("配置命令 INF=2 失败");
+                }
+            }
+        }
+        if (effectOk)
+            lg(QStringLiteral("下装与生效完成（COT=0x14）"));
         lg(QStringLiteral("装置将跑 genconfig.jar（模型约 %1），预期 %2 后 102 才监听")
                .arg(modelMb, QString::fromUtf8(GENCONFIG_HINT_TEXT)));
     } catch (...) {

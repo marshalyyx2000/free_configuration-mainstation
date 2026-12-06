@@ -9,6 +9,8 @@ struct Maintain104Config {
     int port = 2405;
     int asduAddr = 1;
     int timeoutMs = 30000;
+    /** ASDU 0xCA INF=2 等待生效应答的上限；大 SMCD 解压/拉起 router 可能很慢。 */
+    int effect61850TimeoutMs = 15 * 60 * 1000;
 };
 
 class Iec104MaintainClient {
@@ -21,7 +23,7 @@ public:
 
     void downloadFile(const QString& remotePath, const QByteArray& data, int fileInf = 0,
         int chunkSize = 1200, int mesCount = 1);
-    void effectConfigure(int inf);
+    void effectConfigure(int inf, int timeoutMs = -1);
     void stopIec61850Router();
     void effect61850();
     void uploadConfig(const QByteArray& iedList, const QByteArray& stationZip);
@@ -39,7 +41,7 @@ private:
     void sendSAck();
     QByteArray recvUntilAsdu(int expectTyp, int timeoutMs);
     void drainLink(int timeoutMs = 1000);
-    QByteArray sendIAndRecvAsdu(const QByteArray& asdu, int expectTyp);
+    QByteArray sendIAndRecvAsdu(const QByteArray& asdu, int expectTyp, int timeoutMs = -1);
     void sendINoReply(const QByteArray& asdu);
     QByteArray fileInfoPayload(const QString& path, int mesCount);
 

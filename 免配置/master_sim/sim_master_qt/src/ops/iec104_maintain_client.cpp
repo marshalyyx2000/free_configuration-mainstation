@@ -20,6 +20,8 @@ constexpr NativeSocket kInvalidSocket = INVALID_SOCKET;
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -371,10 +373,11 @@ void Iec104MaintainClient::drainLink(int timeoutMs)
     }
 }
 
-QByteArray Iec104MaintainClient::sendIAndRecvAsdu(const QByteArray& asdu, int expectTyp)
+QByteArray Iec104MaintainClient::sendIAndRecvAsdu(const QByteArray& asdu, int expectTyp, int timeoutMs)
 {
     sendAll(buildIFrame(asdu));
-    return recvUntilAsdu(expectTyp, m_cfg.timeoutMs);
+    const int waitMs = timeoutMs > 0 ? timeoutMs : m_cfg.timeoutMs;
+    return recvUntilAsdu(expectTyp, waitMs);
 }
 
 void Iec104MaintainClient::sendINoReply(const QByteArray& asdu)
@@ -435,16 +438,27 @@ void Iec104MaintainClient::downloadFile(const QString& remotePath, const QByteAr
     }
 }
 
-void Iec104MaintainClient::effectConfigure(int inf)
+void Iec104MaintainClient::effectConfigure(int inf, int timeoutMs)
 {
     const int rii = nextRii();
+    // 规范 ASDU202：INF 后信息体为「双命令=0」，RII 在 Cpu 头末字节。
+    // 旧实现把 RII 再追加进 payload，装置把非 0 双命令当控制限定词，
+    // INF=2 StartProgram 常在约 5s 后回 COT=0x15（否定）。
     QByteArray payload;
-    payload.append(char(rii));
+    payload.append(char(0x00));
     QByteArray asdu = buildAsdu(0xCA, inf, payload, 0x14, 0xFF, rii);
-    QByteArray resp = sendIAndRecvAsdu(asdu, 0xCB);
+    const int waitMs = timeoutMs > 0
+        ? timeoutMs
+        : (inf == 2 ? m_cfg.effect61850TimeoutMs : m_cfg.timeoutMs);
+    QByteArray resp = sendIAndRecvAsdu(asdu, 0xCB, waitMs);
     if (resp.isEmpty() || toU8(resp[0]) != 0xCB || toU8(resp[2]) != 0x14) {
+        const quint8 cot = resp.size() > 2 ? toU8(resp[2]) : 0;
         throw std::runtime_error(
-            QStringLiteral("配置命令 INF=%1 失败").arg(inf).toStdString());
+            QStringLiteral("配置命令 INF=%1 失败 COT=0x%2 resp=%3")
+                .arg(inf)
+                .arg(cot, 2, 16, QChar('0'))
+                .arg(QString(resp.toHex()))
+                .toStdString());
     }
 }
 
@@ -469,7 +483,7 @@ void Iec104MaintainClient::stopIec61850Router()
 
 void Iec104MaintainClient::effect61850()
 {
-    effectConfigure(2);
+    effectConfigure(2, m_cfg.effect61850TimeoutMs);
 }
 
 void Iec104MaintainClient::uploadConfig(const QByteArray& iedList, const QByteArray& stationZip)
